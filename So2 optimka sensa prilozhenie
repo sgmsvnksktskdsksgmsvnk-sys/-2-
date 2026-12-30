@@ -1,0 +1,534 @@
+package com.example.so2optimizer
+
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AddCircleOutline
+import androidx.compose.material.icons.filled.AspectRatio
+import androidx.compose.material.icons.filled.Bookmark
+import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material.icons.filled.FavoriteBorder
+import androidx.compose.material.icons.filled.Language
+import androidx.compose.material.icons.filled.Map
+import androidx.compose.material.icons.filled.Public
+import androidx.compose.material.icons.filled.RadioButtonUnchecked
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Speed
+import androidx.compose.material.icons.filled.Thermostat
+import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.unit.dp
+import kotlin.math.roundToInt
+import kotlin.math.tan
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContent {
+            MaterialTheme(colorScheme = darkColorScheme()) {
+                So2OptimizerApp()
+            }
+        }
+    }
+}
+
+private enum class AppLanguage(val code: String, val nativeLabel: String) {
+    RU("ru", "Русский"),
+    EN("en", "English")
+}
+
+private enum class MenuTab(val ruTitle: String, val enTitle: String) {
+    TRAINING_MAPS("Карты", "Maps"),
+    SCREEN_FOV("Экран", "Screen"),
+    FPS_BOOST("FPS", "FPS"),
+    THERMAL("Нагрев", "Heat"),
+    SENS_FIX("Сенса", "Sens"),
+    PUBLISH("Выложить", "Post"),
+    COMMUNITY("Лента", "Feed"),
+    PROFILES("Мои", "Mine"),
+    SETTINGS("Настройки", "Settings");
+
+    fun label(lang: AppLanguage): String = if (lang == AppLanguage.RU) ruTitle else enTitle
+}
+
+private enum class SensSharpnessPreset(
+    val ruLabel: String,
+    val enLabel: String,
+    val fixStrength: Float,
+    val defaultMultiplier: Float
+) {
+    WEAK("Слабый", "Weak", 0.35f, 0.96f),
+    MEDIUM("Средний", "Medium", 0.65f, 1.00f),
+    STRONG("Сильный", "Strong", 0.85f, 1.05f),
+    MAXIMUM("Максимум", "Max", 1.00f, 1.12f);
+
+    fun label(lang: AppLanguage): String = if (lang == AppLanguage.RU) ruLabel else enLabel
+}
+
+private enum class FpsProfileMode(val ruLabel: String, val enLabel: String, val loadFactor: Float) {
+    STABILITY("Стабильность", "Stability", 0.85f),
+    BALANCED("Баланс", "Balanced", 1.00f),
+    MAX_SMOOTH("Макс плавность", "Max Smooth", 1.20f);
+
+    fun label(lang: AppLanguage): String = if (lang == AppLanguage.RU) ruLabel else enLabel
+}
+
+private enum class ThermalRiskLevel(val ruLabel: String, val enLabel: String, val color: Color) {
+    LOW("Низкий риск", "Low Risk", Color(0xFF22C55E)),
+    MEDIUM("Умеренный риск", "Medium Risk", Color(0xFFF59E0B)),
+    HIGH("Высокий риск троттлинга", "High Thermal Risk", Color(0xFFEF4444));
+
+    fun label(lang: AppLanguage): String = if (lang == AppLanguage.RU) ruLabel else enLabel
+}
+
+private data class TrainingMapDrill(
+    val id: String,
+    val title: String,
+    val focusArea: String,
+    val recommendedMinutes: Int,
+    val steps: List<String>,
+    val isCustom: Boolean = false
+)
+
+private data class SavedProfile(
+    val id: Long,
+    val title: String,
+    val preset: String,
+    val fov: Int,
+    val targetFps: Int,
+    val thermalGuardEnabled: Boolean,
+    val baseSens: Float,
+    val fixedSens: Float,
+    val fixPercent: Int,
+    val multiplier: Float
+)
+
+private data class CommunityPreset(
+    val id: Long,
+    val title: String,
+    val author: String,
+    val preset: String,
+    val fov: Int,
+    val targetFps: Int,
+    val thermalGuardEnabled: Boolean,
+    val baseSens: Float,
+    val fixedSens: Float,
+    val fixPercent: Int,
+    val multiplier: Float,
+    val likes: Int = 0,
+    val likedByMe: Boolean = false
+) {
+    fun shareCode(): String {
+        val cleanPreset = preset.substringBefore(" ")
+        val guardFlag = if (thermalGuardEnabled) "TG1" else "TG0"
+        return "SO2|$cleanPreset|FOV$fov|FPS$targetFps|$guardFlag|BASE${"%.2f".format(baseSens)}|OUT${"%.2f".format(fixedSens)}|FIX$fixPercent|M${"%.2f".format(multiplier)}"
+    }
+}
+
+private object SettingsStorage {
+    private const val PREFS_NAME = "so2_optimizer_prefs"
+    private const val KEY_LANG = "app_language_v1"
+
+    fun loadLanguage(context: Context): AppLanguage {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val raw = prefs.getString(KEY_LANG, AppLanguage.RU.code)
+        return AppLanguage.entries.firstOrNull { it.code == raw } ?: AppLanguage.RU
+    }
+
+    fun saveLanguage(context: Context, lang: AppLanguage) {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit().putString(KEY_LANG, lang.code).apply()
+    }
+}
+
+private object CustomDrillStorage {
+    private const val PREFS_NAME = "so2_optimizer_prefs"
+    private const val KEY_CUSTOM_DRILLS = "custom_drills_v1"
+    private const val DRILL_SEP = "##DRILL##"
+    private const val FIELD_SEP = "||"
+    private const val STEP_SEP = "^^"
+
+    private fun escape(value: String): String =
+        value.replace("\\", "\\\\")
+            .replace(DRILL_SEP, "<DRILL>")
+            .replace(FIELD_SEP, "<FLD>")
+            .replace(STEP_SEP, "<STP>")
+
+    private fun unescape(value: String): String =
+        value.replace("<STP>", STEP_SEP)
+            .replace("<FLD>", FIELD_SEP)
+            .replace("<DRILL>", DRILL_SEP)
+            .replace("\\\\", "\\")
+
+    fun load(context: Context): List<TrainingMapDrill> {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val raw = prefs.getString(KEY_CUSTOM_DRILLS, null) ?: return emptyList()
+        if (raw.isBlank()) return emptyList()
+
+        return raw.split(DRILL_SEP).mapNotNull { block ->
+            val parts = block.split(FIELD_SEP)
+            if (parts.size != 4) return@mapNotNull null
+            val id = parts[0].takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            val title = unescape(parts[1])
+            val focusArea = unescape(parts[2])
+            val stepsRaw = unescape(parts[3])
+            val steps = stepsRaw.split(STEP_SEP).map { it.trim() }.filter { it.isNotEmpty() }
+            if (steps.isEmpty()) return@mapNotNull null
+
+            val mins = (steps.size * 3).coerceIn(3, 60)
+            TrainingMapDrill(
+                id = id,
+                title = title,
+                focusArea = focusArea,
+                recommendedMinutes = mins,
+                steps = steps,
+                isCustom = true
+            )
+        }
+    }
+
+    fun save(context: Context, customDrills: List<TrainingMapDrill>) {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val encoded = customDrills.joinToString(DRILL_SEP) { d ->
+            listOf(
+                escape(d.id),
+                escape(d.title),
+                escape(d.focusArea),
+                escape(d.steps.joinToString(STEP_SEP))
+            ).joinToString(FIELD_SEP)
+        }
+        prefs.edit().putString(KEY_CUSTOM_DRILLS, encoded).apply()
+    }
+}
+
+private object ProfileStorage {
+    private const val PREFS_NAME = "so2_optimizer_prefs"
+    private const val KEY_PROFILES = "saved_profiles_v3"
+    private const val ROW_SEP = ";;"
+    private const val FIELD_SEP = "||"
+
+    private fun escape(value: String): String =
+        value.replace("\\", "\\\\")
+            .replace(ROW_SEP, "<ROW>")
+            .replace(FIELD_SEP, "<FLD>")
+
+    private fun unescape(value: String): String =
+        value.replace("<FLD>", FIELD_SEP)
+            .replace("<ROW>", ROW_SEP)
+            .replace("\\\\", "\\")
+
+    fun load(context: Context): List<SavedProfile> {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val raw = prefs.getString(KEY_PROFILES, null) ?: return defaultProfiles()
+        if (raw.isBlank()) return emptyList()
+
+        return raw.split(ROW_SEP).mapNotNull { row ->
+            val parts = row.split(FIELD_SEP)
+            if (parts.size != 10) return@mapNotNull null
+            val id = parts[0].toLongOrNull() ?: return@mapNotNull null
+            val title = unescape(parts[1])
+            val preset = unescape(parts[2])
+            val fov = parts[3].toIntOrNull() ?: return@mapNotNull null
+            val targetFps = parts[4].toIntOrNull()?.coerceIn(30, 144) ?: 120
+            val thermalGuardEnabled = parts[5].toBooleanStrictOrNull() ?: true
+            val baseSens = parts[6].toFloatOrNull() ?: return@mapNotNull null
+            val fixedSens = parts[7].toFloatOrNull() ?: return@mapNotNull null
+            val fixPercent = parts[8].toIntOrNull() ?: return@mapNotNull null
+            val multiplier = parts[9].toFloatOrNull() ?: return@mapNotNull null
+
+            SavedProfile(
+                id = id,
+                title = title,
+                preset = preset,
+                fov = fov,
+                targetFps = targetFps,
+                thermalGuardEnabled = thermalGuardEnabled,
+                baseSens = baseSens,
+                fixedSens = fixedSens,
+                fixPercent = fixPercent,
+                multiplier = multiplier
+            )
+        }
+    }
+
+    fun save(context: Context, profiles: List<SavedProfile>) {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val encoded = profiles.joinToString(ROW_SEP) { p ->
+            listOf(
+                p.id.toString(),
+                escape(p.title),
+                escape(p.preset),
+                p.fov.toString(),
+                p.targetFps.toString(),
+                p.thermalGuardEnabled.toString(),
+                p.baseSens.toString(),
+                p.fixedSens.toString(),
+                p.fixPercent.toString(),
+                p.multiplier.toString()
+            ).joinToString(FIELD_SEP)
+        }
+        prefs.edit().putString(KEY_PROFILES, encoded).apply()
+    }
+
+    fun defaultProfiles(): List<SavedProfile> = listOf(
+        SavedProfile(
+            id = 1L,
+            title = "Турнир 144 FPS + Антитроттл",
+            preset = "4:3",
+            fov = 105,
+            targetFps = 144,
+            thermalGuardEnabled = true,
+            baseSens = 2.40f,
+            fixedSens = 2.12f,
+            fixPercent = 75,
+            multiplier = 1.00f
+        )
+    )
+}
+
+private object SensFovEngine {
+    fun fovScale(baseFovDeg: Float, targetFovDeg: Float): Float {
+        val baseRad = Math.toRadians((baseFovDeg.coerceIn(70f, 120f) / 2.0)).toFloat()
+        val targetRad = Math.toRadians((targetFovDeg.coerceIn(70f, 120f) / 2.0)).toFloat()
+        val baseTan = tan(baseRad)
+        val targetTan = tan(targetRad)
+        return if (baseTan > 0f) targetTan / baseTan else 1f
+    }
+
+    fun calculate(
+        baseValue: Float,
+        sourceAspect: Float,
+        targetAspect: Float,
+        baseFov: Float,
+        targetFov: Float,
+        fixStrength: Float,
+        customMultiplier: Float
+    ): Float {
+        if (sourceAspect <= 0f || targetAspect <= 0f || baseValue <= 0f) return 0f
+        val aspectScale = targetAspect / sourceAspect
+        val combinedScale = aspectScale * fovScale(baseFov, targetFov)
+        val clampedFix = fixStrength.coerceIn(0f, 1f)
+        val result = baseValue * (1f + clampedFix * (combinedScale - 1f)) * customMultiplier
+        return ((result * 100f).roundToInt() / 100f).coerceAtLeast(0f)
+    }
+
+    fun frameBudgetMs(fps: Int): Float {
+        val safeFps = fps.coerceIn(30, 144)
+        return ((1000f / safeFps) * 10f).roundToInt() / 10f
+    }
+
+    fun optimizedFovForAspect(aspectRatio: Float): Float {
+        val raw = when {
+            aspectRatio <= 1.4f -> 108f
+            aspectRatio <= 1.85f -> 98f
+            else -> 92f
+        }
+        return raw.coerceIn(70f, 120f)
+    }
+}
+
+private object ThermalGuardEngine {
+    fun evaluateRisk(
+        fps: Int,
+        sessionMinutes: Int,
+        estimatedTempC: Int,
+        guardEnabled: Boolean
+    ): ThermalRiskLevel {
+        var score = 0
+        if (fps >= 144) score += 2 else if (fps >= 120) score += 1
+        if (sessionMinutes >= 60) score += 2 else if (sessionMinutes >= 30) score += 1
+        if (estimatedTempC >= 43) score += 3 else if (estimatedTempC >= 39) score += 1
+        if (guardEnabled) score -= 1
+
+        return when {
+            score >= 4 -> ThermalRiskLevel.HIGH
+            score >= 2 -> ThermalRiskLevel.MEDIUM
+            else -> ThermalRiskLevel.LOW
+        }
+    }
+
+    fun recommendedFps(currentFps: Int, risk: ThermalRiskLevel): Int {
+        return when (risk) {
+            ThermalRiskLevel.HIGH -> minOf(currentFps, 90)
+            ThermalRiskLevel.MEDIUM -> minOf(currentFps, 120)
+            ThermalRiskLevel.LOW -> currentFps.coerceAtMost(144)
+        }
+    }
+}
+
+private fun copyToClipboard(context: Context, label: String, text: String) {
+    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+    clipboard.setPrimaryClip(ClipData.newPlainText(label, text))
+}
+
+@Composable
+private fun QuickBottomActionBar(
+    lang: AppLanguage,
+    sharpnessLabel: String,
+    fovDeg: Int,
+    accent: Color,
+    secondaryAccent: Color,
+    cardBg: Color,
+    onSensFixClick: () -> Unit,
+    onFovOptimizeClick: () -> Unit,
+    onSettingsClick: () -> Unit
+) {
+    Surface(
+        color = Color(0xFF101520),
+        tonalElevation = 4.dp
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            FilledTonalButton(
+                onClick = onSensFixClick,
+                colors = ButtonDefaults.filledTonalButtonColors(
+                    containerColor = cardBg,
+                    contentColor = Color.White
+                ),
+                shape = RoundedCornerShape(12.dp),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                modifier = Modifier.weight(1.15f)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Tune,
+                    contentDescription = null,
+                    tint = accent,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = if (lang == AppLanguage.RU) "Фикс: $sharpnessLabel" else "Fix: $sharpnessLabel",
+                    style = MaterialTheme.typography.labelMedium,
+                    maxLines = 1
+                )
+            }
+
+            FilledTonalButton(
+                onClick = onFovOptimizeClick,
+                colors = ButtonDefaults.filledTonalButtonColors(
+                    containerColor = cardBg,
+                    contentColor = Color.White
+                ),
+                shape = RoundedCornerShape(12.dp),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                modifier = Modifier.weight(1.1f)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Visibility,
+                    contentDescription = null,
+                    tint = secondaryAccent,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = "FOV $fovDeg°",
+                    style = MaterialTheme.typography.labelMedium,
+                    maxLines = 1
+                )
+            }
+
+            OutlinedButton(
+                onClick = onSettingsClick,
+                shape = RoundedCornerShape(12.dp),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                modifier = Modifier.weight(0.95f)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Settings,
+                    contentDescription = null,
+                    tint = Color.White,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(Modifier.width(4.dp))
+                Text(
+                    text = if (lang == AppLanguage.RU) "Настройки" else "Settings",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = Color.White,
+                    maxLines = 1
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun So2OptimizerApp() {
+    val context = LocalContext.current
+    var appLanguage by remember { mutableStateOf(SettingsStorage.loadLanguage(context)) }
+    LaunchedEffect(appLanguage) {
+        SettingsStorage.saveLanguage(context, appLanguage)
+    }
+
+    var selectedTab by remember { mutableStateOf(MenuTab.SENS_FIX) }
+
+    // Базовые и пользовательские карты для тренировок
+    val builtInDrills = remember {
+        listOf(
+            TrainingMapDrill(
+                id = "aim_reflex",
+                title = "Полигон: Флики и перевод прицела",
+                focusArea = "Аим и точность",
+                recommendedMinutes = 10,
+                steps = listOf(
+                    "3 мин — плавное наведение на статичные мишени на уровне головы.",
+                    "4 мин — быстрые флики между боковыми целями с контролем остановки.",
+                    "3 мин — серии по 2 выстрела с проверкой комфорта сенсы."
+                )
+            ),
+            TrainingMapDrill(
+                id = "spray_control",
+                title = "Спрей и контроль отдачи",
+                focusArea = "Штурмовые винтовки",
+                recommendedMinutes = 10,
+                steps = listOf(
+                    "4 мин — зажим в стену с короткой дистанции для изучения вертикального увода.",
+                    "3 мин — контроль первых 8–10 патронов на средней дистанции.",
+                    "3 мин — отсечки по 3–5 выстрелов с микро-смещением вбок."
+                )
+            ),
+            TrainingMapDrill(
+                id = "strafe_peeks",
+                title = "Стрейфы и контр-пики углов",
+                focusArea = "Движение и тайминг",
+                recommendedMinutes = 12,
+                steps = listOf(
+                    "4 мин — короткие стрейфы влево/вправо с остановкой перед выстрелом.",
+                    "4 мин — выход из-за укрытия с пред-наведением прицела на угол.",
+                    "4 мин — проверка обзора по краям экрана при растяге и выбранном FOV."
+                )
+            ),
+            TrainingMapDrill(
+                id = "awp_angles",
+                title = "Снайперская разминка и удержание углов",
+                focusArea = "AWM / Снайперки",
+                recommendedMinutes = 8,
+                steps = listOf(
+                    "3 мин — быстрый прицел +
